@@ -1,0 +1,253 @@
+name: NEXORA CORE CI & Validation
+
+on:
+  push:
+    branches: ["main", "master", "develop"]
+  pull_request:
+    branches: ["main", "master", "develop"]
+  workflow_dispatch:
+    inputs:
+      run_coverage:
+        description: "Generate pytest coverage report"
+        required: false
+        default: "true"
+        type: choice
+        options: ["true", "false"]
+      strict_lint:
+        description: "Fail workflow on Ruff lint/format issues"
+        required: false
+        default: "false"
+        type: choice
+        options: ["true", "false"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  validate-and-build:
+    name: Validate & Build (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: "pip"
+
+      - name: Install FFmpeg
+        id: ffmpeg_install
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version | head -n 1
+
+      - name: Install Python dependencies
+        id: pip_install
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          fi
+          pip install pytest pytest-cov ruff pip-audit
+
+      - name: Python syntax compilation check
+        id: compile_check
+        run: |
+          python -m compileall -q .
+
+      - name: Ruff linting and formatting checks
+        id: ruff_check
+        run: |
+          if [ "${{ inputs.strict_lint }}" = "true" ]; then
+            ruff check .
+            ruff format --check .
+          else
+            ruff check . || true
+            ruff format --check . || true
+          fi
+
+      - name: AI engine, manhwa, character, world & continuity checks
+        id: engine_checks
+        run: |
+          python - <<'PY'
+          import importlib
+
+          modules = [
+              "config",
+              "logging_config",
+              "Omni_engine",
+              "Image_engine",
+              "Anime_quality_engine",
+              "Anime_visual_engine",
+              "ui.common",
+              "ui.registry",
+          ]
+          found, missing = [], []
+          for mod in modules:
+              try:
+                  importlib.import_module(mod)
+                  found.append(mod)
+              except Exception as exc:
+                  missing.append((mod, str(exc)))
+
+          print("Imported modules:", found)
+          if missing:
+              print("Optional/missing modules:", missing)
+
+          try:
+              from Omni_engine import OmniEngine
+              engine = OmniEngine(text_provider="offline-safe", image_provider="offline-safe")
+              assert engine.check_canon("Kael and Leon duel in obsidian rain") == []
+              assert "pavan" in engine.check_canon("Pavan enters the scene")
+              res = engine.run("Draft a dark-fantasy panel for Kael", project_id="the_abyssent")
+              assert res.ok, f"OmniEngine run failed: {res.error}"
+              engine.close()
+              print("OmniEngine canon & routing checks: PASS")
+          except ImportError:
+              print("OmniEngine not present yet; skipping runtime guard assertion.")
+          PY
+
+      - name: Image, video, audio & subtitle dependency checks
+        id: media_checks
+        run: |
+          python - <<'PY'
+          deps = [
+              "PIL", "cv2", "numpy", "streamlit", "google.genai", "openai",
+              "imageio", "moviepy", "pydub", "srt", "pysrt",
+          ]
+          available, absent = [], []
+          for pkg in deps:
+              try:
+                  __import__(pkg)
+                  available.append(pkg)
+              except Exception:
+                  absent.append(pkg)
+          print("Available media/AI packages:", available)
+          print("Absent/optional media packages:", absent)
+          PY
+
+      - name: Pytest with coverage reports
+        id: pytest_run
+        run: |
+          if [ -d tests ] || ls test_*.py *_test.py >/dev/null 2>&1; then
+            if [ "${{ inputs.run_coverage }}" = "true" ]; then
+              pytest --cov=. --cov-report=term-missing --cov-report=xml:coverage.xml
+            else
+              pytest
+            fi
+          else
+            echo "No pytest test files found yet; skipping test execution."
+          fi
+
+      - name: Dependency security checks (pip-audit)
+        id: security_audit
+        run: |
+          if [ -f requirements.txt ]; then
+            pip-audit -r requirements.txt --format json --output pip-audit-report.json || true
+            cat pip-audit-report.json | head -c 2000 || true
+          else
+            echo "No requirements.txt found; skipping pip-audit."
+          fi
+
+      - name: Secret exposure scanning
+        id: secret_scan
+        run: |
+          python - <<'PY'
+          import re
+          from pathlib import Path
+
+          patterns = [
+              ("Google API Key", re.compile(r"AIza[0-9A-Za-z\-_]{35}")),
+              ("OpenAI Key", re.compile(r"sk-[A-Za-z0-9]{20,}")),
+              ("GitHub PAT", re.compile(r"ghp_[A-Za-z0-9]{36}")),
+              ("Private Key", re.compile(r"-----BEGIN (RSA|EC|OPENSSH|PRIVATE) KEY-----")),
+          ]
+          skip_dirs = {".git", ".github", "__pycache__", ".venv", "venv", "node_modules"}
+          hits = []
+          for path in Path(".").rglob("*"):
+              if not path.is_file() or any(part in skip_dirs for part in path.parts):
+                  continue
+              if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".db", ".sqlite", ".pyc", ".zip"}:
+                  continue
+              try:
+                  content = path.read_text(encoding="utf-8", errors="ignore")
+              except Exception:
+                  continue
+              for label, rx in patterns:
+                  if rx.search(content):
+                      hits.append(f"{label} in {path}")
+
+          if hits:
+              print("POTENTIAL SECRETS DETECTED:")
+              for h in hits:
+                  print(" -", h)
+              raise SystemExit(1)
+          print("Secret exposure scan: CLEAN")
+          PY
+
+      - name: Application startup smoke test
+        id: smoke_test
+        run: |
+          python - <<'PY'
+          import importlib
+          import os
+          os.environ.setdefault("STREAMLIT_SERVER_HEADLESS", "true")
+          entry = "streamlit_app" if os.path.exists("streamlit_app.py") else ("app" if os.path.exists("app.py") else None)
+          if not entry:
+              print("No app.py or streamlit_app.py found; skipping smoke test.")
+          else:
+              mod = importlib.import_module(entry)
+              assert mod is not None
+              print(f"Smoke test passed for {entry}.py")
+          PY
+
+      - name: Build artifact generation
+        id: artifact_build
+        run: |
+          mkdir -p build_artifact
+          cp -r config.py logging_config.py Omni_engine.py ui build_artifact/ 2>/dev/null || true
+          for f in app.py streamlit_app.py Image_engine.py Anime_quality_engine.py Anime_visual_engine.py requirements.txt coverage.xml pip-audit-report.json; do
+            [ -f "$f" ] && cp "$f" build_artifact/ || true
+          done
+          tar -czf nexora-core-build-py${{ matrix.python-version }}.tar.gz -C build_artifact .
+          ls -lh nexora-core-build-py${{ matrix.python-version }}.tar.gz
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexora-core-artifact-py${{ matrix.python-version }}
+          path: nexora-core-build-py${{ matrix.python-version }}.tar.gz
+          if-no-files-found: warn
+
+      - name: GitHub Actions summary & failure report
+        if: always()
+        run: |
+          {
+            echo "### NEXORA CORE CI Summary (Python ${{ matrix.python-version }})"
+            echo "- **Event:** ${{ github.event_name }}"
+            echo "- **Ref:** ${{ github.ref }}"
+            echo "- **Job Status:** ${{ job.status }}"
+            echo "- **FFmpeg:** ${{ steps.ffmpeg_install.outcome }}"
+            echo "- **Dependencies:** ${{ steps.pip_install.outcome }}"
+            echo "- **Syntax Compile:** ${{ steps.compile_check.outcome }}"
+            echo "- **Ruff:** ${{ steps.ruff_check.outcome }}"
+            echo "- **Engine & Canon Checks:** ${{ steps.engine_checks.outcome }}"
+            echo "- **Media Dependencies:** ${{ steps.media_checks.outcome }}"
+            echo "- **Pytest & Coverage:** ${{ steps.pytest_run.outcome }}"
+            echo "- **Dependency Audit:** ${{ steps.security_audit.outcome }}"
+            echo "- **Secret Scan:** ${{ steps.secret_scan.outcome }}"
+            echo "- **Startup Smoke Test:** ${{ steps.smoke_test.outcome }}"
+            echo "- **Artifact Build:** ${{ steps.artifact_build.outcome }}"
+          } >> "$GITHUB_STEP_SUMMARY"
